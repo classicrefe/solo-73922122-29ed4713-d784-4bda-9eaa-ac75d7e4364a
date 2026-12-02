@@ -1,0 +1,8 @@
+services:
+  hepu:
+    build: .
+    image: hepu:latest
+    container_name: hepu
+    ports:
+      - "8080:80"
+    restart: unless-stopped

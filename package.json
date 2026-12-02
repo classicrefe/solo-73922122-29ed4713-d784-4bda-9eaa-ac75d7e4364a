@@ -1,0 +1,19 @@
+{
+  "name": "hepu",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "核谱页：按支选择抄本，核对父系关系是否成立",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.1",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.5"
+  }
+}
