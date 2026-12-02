@@ -1,9 +1,37 @@
-import { analyze, applyLocks, countEnteredRelations, makeBranch, makeRelation, MAX_BRANCHES, MAX_RELATIONS, MAX_RELATIONS_PER_COPY } from './domain/engine';
-import type { AnalysisResult, Branch, LockMap, Query, SelectionValidity } from './domain/types';
+import {
+  analyze,
+  analyzeDuplicateFather,
+  applyLocks,
+  countEnteredRelations,
+  makeBranch,
+  makeRelation,
+  MAX_BRANCHES,
+  MAX_RELATIONS,
+  MAX_RELATIONS_PER_COPY,
+} from './domain/engine';
+import type {
+  AnalysisResult,
+  Branch,
+  DuplicateFatherAnalysis,
+  LockMap,
+  Query,
+  SelectionIssueKind,
+  SelectionValidity,
+} from './domain/types';
 import { createInitialState, loadSampleState, loadState, saveState, type AppState, type Notice } from './state';
 
 export function mountApp(root: HTMLElement): void {
   let state: AppState = loadState();
+  /**
+   * 「作废明细」里按人物查双父的界面状态。
+   * 放在闭包里而非存档里：改录、锁定生效或试锁退回都会重渲染，
+   * 这里保留正在查的人物与正展开的那套命中选法。
+   */
+  let dupLookup: { person: string; expandedMask: number | null; open: boolean } = {
+    person: '',
+    expandedMask: null,
+    open: false,
+  };
 
   function persist(): void {
     saveState(state);
@@ -106,7 +134,8 @@ export function mountApp(root: HTMLElement): void {
     const h1 = document.createElement('h1');
     h1.textContent = '核谱页 · 抄本父系核对';
     const p = document.createElement('p');
-    p.textContent = '每支两份抄本整本二选一；同一人有两个不同父亲、或成为自己的祖先，该选法作废。填疑似祖先与后人编号，找出换抄本最少的两套选法。';
+    p.textContent =
+      '每支两份抄本整本二选一；同一人有两个不同父亲、或成为自己的祖先，该选法作废。填疑似祖先与后人编号，找出换抄本最少的两套选法；作废明细里可按人物追查双父记录。';
     header.append(h1, p);
     return header;
   }
@@ -351,7 +380,7 @@ export function mountApp(root: HTMLElement): void {
     invalidBadge.textContent = `作废 ${analysis.invalidCount} 套`;
     const validBadge = document.createElement('span');
     validBadge.className = 'badge green';
-    validBadge.textContent = `成立 ${analysis.valid.length} 套`;
+    validBadge.textContent = `成立 ${analysis.validCount} 套`;
     stats.append(totalBadge, invalidBadge, validBadge);
     if (analysis.status !== 'empty' && analysis.status !== 'invalid-input') wrap.appendChild(stats);
 
@@ -378,6 +407,8 @@ export function mountApp(root: HTMLElement): void {
           ? analysis.inputErrors.join(' ')
           : '录入有误，请检查左侧标红项。';
         wrap.appendChild(n);
+        // 录入有误时总览无法统计，但保留按人物查双父入口，避免改录途中丢掉正在看的明细
+        wrap.appendChild(renderInvalidDetails(analysis));
         break;
       }
       case 'no-query': {
@@ -396,6 +427,7 @@ export function mountApp(root: HTMLElement): void {
         if (analysis.conflictSample) {
           wrap.appendChild(renderSelectionCard(analysis.conflictSample, '作废示例', 'bad', undefined));
         }
+        wrap.appendChild(renderInvalidDetails(analysis));
         break;
       }
       case 'single': {
@@ -469,17 +501,219 @@ export function mountApp(root: HTMLElement): void {
     return card;
   }
 
+  const ISSUE_LABEL: Record<SelectionIssueKind, string> = {
+    'duplicate-father': '双父',
+    cycle: '成环',
+  };
+
+  /**
+   * 总览里的作废明细：
+   * - 只留精简结果（选法掩码 + 原因类别），不再逐套留存关系图与完整原因；
+   * - 顶部提供按人物查双父的定向核对入口。
+   */
   function renderInvalidDetails(analysis: AnalysisResult): HTMLElement {
     const details = document.createElement('details');
     details.className = 'invalid-detail';
-    const summary = document.createElement('summary');
-    summary.textContent = `查看作废选法明细（${analysis.invalid.length} 套，前 10 套）`;
-    details.appendChild(summary);
-    analysis.invalid.slice(0, 10).forEach((sel) => {
-      const mini = renderSelectionCard(sel, `选法 ${maskText(sel.mask)}`, 'bad', undefined);
-      details.appendChild(mini);
+    details.open = dupLookup.open;
+    details.addEventListener('toggle', () => {
+      dupLookup = { ...dupLookup, open: details.open };
     });
+    const summary = document.createElement('summary');
+    summary.textContent = `查看作废明细（${analysis.invalidCount} 套，前 ${analysis.invalidSamples.length} 套精简结果）`;
+    details.appendChild(summary);
+
+    const dup = analyzeDuplicateFather(state.branches, state.locks, dupLookup.person);
+    dupHost = document.createElement('div');
+    dupHost.className = 'dup-host';
+    dupHost.appendChild(renderDuplicateFatherBox(dup));
+    details.appendChild(dupHost);
+
+    if (analysis.status === 'invalid-input') {
+      const p = document.createElement('div');
+      p.className = 'summary-line';
+      p.textContent = '录入有误，暂无法统计作废选法；修正后再查。';
+      details.appendChild(p);
+      return details;
+    }
+
+    if (analysis.invalidSamples.length === 0) {
+      const p = document.createElement('div');
+      p.className = 'summary-line';
+      p.textContent = '当前锁定下没有作废选法。';
+      details.appendChild(p);
+      return details;
+    }
+
+    const list = document.createElement('div');
+    list.className = 'invalid-summary-list';
+    analysis.invalidSamples.forEach((sample) => {
+      const row = document.createElement('div');
+      row.className = 'invalid-summary-row';
+      const mask = document.createElement('span');
+      mask.className = 'invalid-mask';
+      mask.textContent = maskText(sample.mask);
+      const kinds = document.createElement('span');
+      kinds.className = 'invalid-kinds';
+      kinds.textContent = sample.kinds.map((k) => ISSUE_LABEL[k]).join(' · ');
+      row.append(mask, kinds);
+      list.appendChild(row);
+    });
+    details.appendChild(list);
     return details;
+  }
+
+  /** 「按人物查双父」的挂载点：换人物时只重绘这一块，不重算总览与最少换本 */
+  let dupHost: HTMLElement | null = null;
+
+  /** 只重绘按人物查双父这一块，保留总览与正展开的明细 */
+  function refreshDuplicateFatherBox(focusInput = false): void {
+    if (!dupHost) return;
+    dupHost.innerHTML = '';
+    const dup = analyzeDuplicateFather(state.branches, state.locks, dupLookup.person);
+    dupHost.appendChild(renderDuplicateFatherBox(dup));
+    if (focusInput) {
+      const input = dupHost.querySelector<HTMLInputElement>('input[aria-label="按人物查双父的人物编号"]');
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
+    }
+  }
+
+  /** 按人物查双父：输入编号，查当前锁定下哪些选法给了此人两个或更多不同父亲 */
+  function renderDuplicateFatherBox(dup: DuplicateFatherAnalysis): HTMLElement {
+    const box = document.createElement('div');
+    box.className = 'dup-box';
+
+    const title = document.createElement('div');
+    title.className = 'dup-title';
+    title.textContent = '按人物查双父';
+    box.appendChild(title);
+
+    const row = document.createElement('div');
+    row.className = 'dup-row';
+    const input = document.createElement('input');
+    input.placeholder = '人物编号';
+    input.value = dupLookup.person;
+    input.setAttribute('aria-label', '按人物查双父的人物编号');
+    input.addEventListener('input', () => {
+      dupLookup = { person: input.value, expandedMask: null, open: dupLookup.open };
+      refreshDuplicateFatherBox(true);
+    });
+    row.appendChild(input);
+
+    const clearBtn = document.createElement('button');
+    clearBtn.className = 'dup-clear';
+    clearBtn.textContent = '清除';
+    clearBtn.addEventListener('click', () => {
+      dupLookup = { person: '', expandedMask: null, open: dupLookup.open };
+      refreshDuplicateFatherBox(true);
+    });
+    row.appendChild(clearBtn);
+    box.appendChild(row);
+
+    switch (dup.status) {
+      case 'empty': {
+        const n = document.createElement('div');
+        n.className = 'summary-line';
+        n.textContent = '先录入关系，再按人物追查双父记录。';
+        box.appendChild(n);
+        break;
+      }
+      case 'invalid-input': {
+        const n = document.createElement('div');
+        n.className = 'notice error';
+        n.textContent = dup.inputErrors.join(' ');
+        box.appendChild(n);
+        break;
+      }
+      case 'no-person': {
+        const n = document.createElement('div');
+        n.className = 'summary-line';
+        n.textContent = '填写人物编号，查当前锁定下哪些选法给了这个人两个或更多不同父亲。';
+        box.appendChild(n);
+        break;
+      }
+      case 'none': {
+        const n = document.createElement('div');
+        n.className = 'notice info';
+        n.textContent = `人物 ${dup.person}：当前锁定下 ${dup.totalSelections} 套选法均未出现两个不同父亲。`;
+        box.appendChild(n);
+        break;
+      }
+      case 'found': {
+        const n = document.createElement('div');
+        n.className = 'notice info';
+        n.textContent =
+          `人物 ${dup.person}：当前锁定下 ${dup.totalSelections} 套选法中有 ${dup.hitCount} 套给了两个或更多不同父亲` +
+          `（同一选法只计一次），下列前 ${dup.hits.length} 套按原枚举顺序排列。`;
+        box.appendChild(n);
+
+        if (dup.hiddenHitCount > 0) {
+          const more = document.createElement('div');
+          more.className = 'summary-line';
+          more.textContent = `另有 ${dup.hiddenHitCount} 套命中未列出。`;
+          box.appendChild(more);
+        }
+
+        dup.hits.forEach((mask, i) => {
+          box.appendChild(renderDuplicateHit(mask, dup.hitDetails[i], dupLookup.expandedMask === mask));
+        });
+        break;
+      }
+    }
+    return box;
+  }
+
+  function renderDuplicateHit(
+    mask: number,
+    detail: DuplicateFatherAnalysis['hitDetails'][number],
+    expanded: boolean,
+  ): HTMLElement {
+    const card = document.createElement('div');
+    card.className = 'dup-card';
+
+    const head = document.createElement('button');
+    head.className = 'dup-head';
+    head.setAttribute('aria-expanded', String(expanded));
+    const maskEl = document.createElement('span');
+    maskEl.className = 'invalid-mask';
+    maskEl.textContent = maskText(mask);
+    const info = document.createElement('span');
+    info.className = 'dup-head-info';
+    info.textContent = `选法 ${maskEl.textContent} · ${detail.distinctFatherCount} 个不同父亲${expanded ? ' ▾' : ' ▸'}`;
+    head.append(maskEl, info);
+    head.addEventListener('click', () => {
+      dupLookup = { ...dupLookup, expandedMask: expanded ? null : mask };
+      refreshDuplicateFatherBox();
+    });
+    card.appendChild(head);
+
+    if (!expanded) return card;
+
+    const list = document.createElement('div');
+    list.className = 'dup-father-list';
+    detail.fathers.forEach((father) => {
+      const item = document.createElement('div');
+      item.className = 'dup-father';
+      const name = document.createElement('div');
+      name.className = 'dup-father-name';
+      name.textContent = `父亲 ${father.father}`;
+      item.appendChild(name);
+
+      const sources = document.createElement('ul');
+      sources.className = 'dup-source-list';
+      father.sources.forEach((src) => {
+        const li = document.createElement('li');
+        li.textContent = `第 ${src.branchIndex} 支（${src.branchName}）· 抄本 ${src.copy === 0 ? 'A' : 'B'} · 第 ${src.row} 条`;
+        sources.appendChild(li);
+      });
+      item.appendChild(sources);
+      list.appendChild(item);
+    });
+    card.appendChild(list);
+    return card;
   }
 
   function maskText(mask: number): string {

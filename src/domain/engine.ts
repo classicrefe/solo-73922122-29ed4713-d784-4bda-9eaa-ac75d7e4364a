@@ -2,10 +2,15 @@ import type {
   AnalysisResult,
   Branch,
   ChainStep,
+  DuplicateFatherAnalysis,
+  DuplicateFatherHit,
+  FatherHit,
+  InvalidSummary,
   LockAttemptResult,
   LockMap,
   Query,
   Relation,
+  SelectionIssue,
   SelectionValidity,
   ValidationResult,
 } from './types';
@@ -13,6 +18,9 @@ import type {
 export const MAX_BRANCHES = 12;
 export const MAX_RELATIONS_PER_COPY = 10;
 export const MAX_RELATIONS = MAX_BRANCHES * 2 * MAX_RELATIONS_PER_COPY; // 240
+export const MAX_DUPLICATE_HITS_SHOWN = 10;
+/** 总览作废明细最多列出的精简条数 */
+export const MAX_INVALID_SUMMARIES = 10;
 
 let relationSeq = 0;
 export function makeRelation(father = '', child = ''): Relation {
@@ -97,6 +105,7 @@ export function collectRelations(branches: Branch[], mask: number): Relation[] {
 export function checkSelection(branches: Branch[], mask: number): SelectionValidity {
   const relations = collectRelations(branches, mask);
   const reasons: string[] = [];
+  const issues: SelectionIssue[] = [];
   const parentMap = new Map<string, string>();
   const duplicateFathers: string[] = [];
 
@@ -109,7 +118,9 @@ export function checkSelection(branches: Branch[], mask: number): SelectionValid
     }
   }
   if (duplicateFathers.length > 0) {
-    reasons.push(`同一人有两个不同父亲：${duplicateFathers.join('；')}。`);
+    const detail = `同一人有两个不同父亲：${duplicateFathers.join('；')}。`;
+    reasons.push(detail);
+    issues.push({ kind: 'duplicate-father', detail });
   }
 
   // Kahn 拓扑：每个节点的入度 = 它作为儿子出现的次数（无矛盾时为 0 或 1）
@@ -139,10 +150,12 @@ export function checkSelection(branches: Branch[], mask: number): SelectionValid
   }
   if (visited !== nodes.size) {
     const inCycle = [...nodes].filter((n) => (indegree.get(n) ?? 0) > 0);
-    reasons.push(`父系成环，有人成为自己的祖先：${inCycle.join('、')}。`);
+    const detail = `父系成环，有人成为自己的祖先：${inCycle.join('、')}。`;
+    reasons.push(detail);
+    issues.push({ kind: 'cycle', detail });
   }
 
-  return { mask, ok: reasons.length === 0, reasons, relations, parentMap };
+  return { mask, ok: reasons.length === 0, reasons, issues, relations, parentMap };
 }
 
 /** 沿父系链从后人向上追溯，直到疑似祖先；返回祖先到后人的链，不通则 null */
@@ -166,7 +179,7 @@ export function findChain(
   return reversed.reverse();
 }
 
-/** 枚举全部 2^n 份选法并核对 */
+/** 枚举全部 2^n 份选法并核对（供测试与少量场景使用；总览改用流式枚举） */
 export function enumerate(branches: Branch[]): SelectionValidity[] {
   const n = branches.length;
   const out: SelectionValidity[] = [];
@@ -174,6 +187,28 @@ export function enumerate(branches: Branch[]): SelectionValidity[] {
     out.push(checkSelection(branches, mask));
   }
   return out;
+}
+
+/** 按原枚举顺序（掩码从小到大）遍历满足锁定的掩码，不做逐套核对 */
+export function forEachSelectionMask(
+  branches: Branch[],
+  locks: LockMap,
+  visit: (mask: number) => void,
+): void {
+  const n = branches.length;
+  for (let mask = 0; mask < 1 << n; mask += 1) {
+    if (!satisfiesLocks(mask, branches, locks)) continue;
+    visit(mask);
+  }
+}
+
+/** 按原枚举顺序（掩码从小到大）逐套遍历满足锁定的选法并做完整核对 */
+export function forEachSelection(
+  branches: Branch[],
+  locks: LockMap,
+  visit: (sel: SelectionValidity) => void,
+): void {
+  forEachSelectionMask(branches, locks, (mask) => visit(checkSelection(branches, mask)));
 }
 
 /** 掩码是否满足锁定（未锁定的支自由） */
@@ -227,13 +262,18 @@ function emptyResult(query: Query): AnalysisResult {
     inputErrors: [],
     totalSelections: 0,
     invalidCount: 0,
-    valid: [],
-    invalid: [],
+    validCount: 0,
+    invalidSamples: [],
     query,
   };
 }
 
-/** 主入口：按当前数据与锁定重新核对 */
+/** 作废选法的精简结论：只留掩码与原因类别，不保留关系图和完整原因 */
+function summarizeInvalid(sel: SelectionValidity): InvalidSummary {
+  return { mask: sel.mask, kinds: sel.issues.map((i) => i.kind) };
+}
+
+/** 主入口：按当前数据与锁定重新核对（流式枚举，仅留存所需选法） */
 export function analyze(branches: Branch[], query: Query, locks: LockMap): AnalysisResult {
   const trimmedQuery: Query = { ancestor: query.ancestor.trim(), descendant: query.descendant.trim() };
 
@@ -244,86 +284,163 @@ export function analyze(branches: Branch[], query: Query, locks: LockMap): Analy
     return { ...emptyResult(trimmedQuery), status: 'invalid-input', inputErrors: validation.errors };
   }
 
-  const all = enumerate(branches).filter((s) => satisfiesLocks(s.mask, branches, locks));
-  const valid = all.filter((s) => s.ok);
-  const invalid = all.filter((s) => !s.ok);
+  let totalSelections = 0;
+  let invalidCount = 0;
+  let validCount = 0;
+  let firstInvalid: SelectionValidity | undefined;
+  const invalidSamples: InvalidSummary[] = [];
+  const connectable: SelectionValidity[] = [];
+  const nonConnectable: SelectionValidity[] = [];
+  const needChain =
+    trimmedQuery.ancestor !== '' &&
+    trimmedQuery.descendant !== '' &&
+    trimmedQuery.ancestor !== trimmedQuery.descendant;
 
-  if (valid.length === 0) {
-    return {
-      status: 'conflict',
-      inputErrors: [],
-      totalSelections: all.length,
-      invalidCount: invalid.length,
-      conflictSample: invalid[0],
-      valid,
-      invalid,
-      query: trimmedQuery,
-    };
+  forEachSelection(branches, locks, (sel) => {
+    totalSelections += 1;
+    if (!sel.ok) {
+      invalidCount += 1;
+      if (invalidSamples.length < MAX_INVALID_SUMMARIES) invalidSamples.push(summarizeInvalid(sel));
+      firstInvalid ??= sel;
+      return;
+    }
+    validCount += 1;
+    if (!needChain) return;
+    const chain = findChain(sel.parentMap, trimmedQuery.ancestor, trimmedQuery.descendant);
+    if (chain === null) nonConnectable.push(sel);
+    else connectable.push(sel);
+  });
+
+  const base = { inputErrors: [], totalSelections, invalidCount, validCount, invalidSamples, query: trimmedQuery };
+
+  if (validCount === 0) {
+    return { ...base, status: 'conflict', conflictSample: firstInvalid };
   }
 
   if (trimmedQuery.ancestor === '' || trimmedQuery.descendant === '') {
-    return {
-      status: 'no-query',
-      inputErrors: [],
-      totalSelections: all.length,
-      invalidCount: invalid.length,
-      valid,
-      invalid,
-      query: trimmedQuery,
-    };
+    return { ...base, status: 'no-query' };
   }
 
   if (trimmedQuery.ancestor === trimmedQuery.descendant) {
     return {
+      ...base,
       status: 'invalid-input',
       inputErrors: ['疑似祖先与疑似后人须为不同人物编号。'],
-      totalSelections: all.length,
-      invalidCount: invalid.length,
-      valid,
-      invalid,
-      query: trimmedQuery,
     };
-  }
-
-  const connectable: SelectionValidity[] = [];
-  const nonConnectable: SelectionValidity[] = [];
-  for (const s of valid) {
-    const chain = findChain(s.parentMap, trimmedQuery.ancestor, trimmedQuery.descendant);
-    if (chain === null) nonConnectable.push(s);
-    else connectable.push(s);
   }
 
   if (connectable.length === 0 || nonConnectable.length === 0) {
     const only = connectable[0];
     return {
+      ...base,
       status: 'single',
-      inputErrors: [],
-      totalSelections: all.length,
-      invalidCount: invalid.length,
-      valid,
-      invalid,
       connectable: only,
       nonConnectable: nonConnectable[0],
       chain: only ? findChain(only.parentMap, trimmedQuery.ancestor, trimmedQuery.descendant) ?? undefined : undefined,
-      query: trimmedQuery,
     };
   }
 
   const pair = findClosestPair(connectable, nonConnectable, branches);
   const chain = findChain(pair.a.parentMap, trimmedQuery.ancestor, trimmedQuery.descendant)!;
   return {
+    ...base,
     status: 'pair',
-    inputErrors: [],
-    totalSelections: all.length,
-    invalidCount: invalid.length,
-    valid,
-    invalid,
     connectable: pair.a,
     nonConnectable: pair.b,
     changedBranches: pair.changedBranches,
     minChanges: pair.distance,
     chain,
-    query: trimmedQuery,
+  };
+}
+
+/**
+ * 某人物在一份选法里的全部父亲及出处。
+ * 逐条扫描关系：同一父亲重复抄录也各列一条出处；只要不同父亲数 >= 2 即命中。
+ */
+export function collectFathersForPerson(
+  branches: Branch[],
+  mask: number,
+  person: string,
+): DuplicateFatherHit | null {
+  const byFather = new Map<string, FatherHit>();
+  branches.forEach((b, bi) => {
+    const copy = ((mask >> bi) & 1) === 0 ? b.copyA : b.copyB;
+    copy.relations.forEach((r, ri) => {
+      if (r.child.trim() !== person || r.father.trim() === '') return;
+      const father = r.father.trim();
+      let hit = byFather.get(father);
+      if (!hit) {
+        hit = { father, sources: [] };
+        byFather.set(father, hit);
+      }
+      hit.sources.push({ branchIndex: bi + 1, branchName: b.name, copy: ((mask >> bi) & 1) as 0 | 1, row: ri + 1 });
+    });
+  });
+
+  const fathers = [...byFather.values()];
+  if (fathers.length < 2) return null;
+  return { mask, person, fathers, distinctFatherCount: fathers.length };
+}
+
+/**
+ * 按人物查双父（「作废明细」里的定向核对）。
+ * - 只判双父，不建成环拓扑、不算父系链与最少换本，换人物时即时重算；
+ * - 同一选法只计一次；
+ * - 按原枚举顺序（掩码从小到大）取前 10 套，另给命中总数；
+ * - 仍只在当前锁定下的选法内核对。
+ */
+export function analyzeDuplicateFather(
+  branches: Branch[],
+  locks: LockMap,
+  personInput: string,
+): DuplicateFatherAnalysis {
+  const person = personInput.trim();
+  const empty: DuplicateFatherAnalysis = {
+    status: 'empty',
+    inputErrors: [],
+    person,
+    totalSelections: 0,
+    hitCount: 0,
+    hits: [],
+    hitDetails: [],
+    hiddenHitCount: 0,
+  };
+
+  if (countEnteredRelations(branches) === 0) return empty;
+
+  const validation = validateInput(branches);
+  if (!validation.ok) {
+    return { ...empty, status: 'invalid-input', inputErrors: validation.errors };
+  }
+
+  let totalSelections = 0;
+  let hitCount = 0;
+  const hits: number[] = [];
+  const hitDetails: DuplicateFatherHit[] = [];
+  forEachSelectionMask(branches, locks, (mask) => {
+    totalSelections += 1;
+    const hit = collectFathersForPerson(branches, mask, person);
+    if (hit === null) return;
+    hitCount += 1;
+    if (hits.length < MAX_DUPLICATE_HITS_SHOWN) {
+      hits.push(mask);
+      hitDetails.push(hit);
+    }
+  });
+
+  if (person === '') {
+    return { ...empty, status: 'no-person', totalSelections };
+  }
+
+  return {
+    status: hitCount > 0 ? 'found' : 'none',
+    inputErrors: [],
+    person,
+    totalSelections,
+    hitCount,
+    hits,
+    hitDetails,
+    hiddenHitCount: Math.max(0, hitCount - hits.length),
   };
 }
 

@@ -32,6 +32,24 @@ function fillRelation(box: HTMLElement, rowIdx: number, father: string, child: s
   setInput(row.querySelector<HTMLInputElement>("input[placeholder='儿子编号']")!, child);
 }
 
+/** 直接写入本地存档并挂载，省去逐格录入 */
+function seedState(data: unknown): HTMLElement {
+  window.localStorage.setItem('hepu-state-v1', JSON.stringify(data));
+  document.body.innerHTML = '<div id="app"></div>';
+  const el = document.getElementById('app') as HTMLElement;
+  mountApp(el);
+  return el;
+}
+
+type CopySpec = [string, string][];
+
+function branchState(id: string, name: string, a: CopySpec, b: CopySpec) {
+  const mk = (rows: CopySpec, prefix: string) => ({
+    relations: rows.map(([father, child], i) => ({ id: `${prefix}${i}`, father, child })),
+  });
+  return { id, name, copyA: mk(a, `${id}_a`), copyB: mk(b, `${id}_b`) };
+}
+
 describe('核谱页端到端走查', () => {
   let root: HTMLElement;
 
@@ -139,5 +157,173 @@ describe('核谱页端到端走查', () => {
     const text = root.textContent ?? '';
     expect(text).toContain('须同时填写');
     expect(text).not.toContain('候选选法');
+  });
+
+  function dupInput(): HTMLInputElement {
+    return root.querySelector<HTMLInputElement>('input[aria-label="按人物查双父的人物编号"]')!;
+  }
+
+  function typePerson(value: string): void {
+    const input = dupInput();
+    input.value = value;
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+  }
+
+  it('作废明细里按人物查双父：命中总数、前 10 套按枚举顺序，点开列全部父亲与出处', () => {
+    // 支1 给父亲 1 或 3，支2 给父亲 4 或 5；任何一套选法人物 2 都有两个不同父亲，共 4 套
+    root = seedState({
+      branches: [
+        branchState('b1', '第 1 支', [['1', '2']], [['3', '2']]),
+        branchState('b2', '第 2 支', [['4', '2']], [['5', '2']]),
+      ],
+      query: { ancestor: '1', descendant: '4' },
+      locks: {},
+    });
+    expect(root.textContent).toContain('按人物查双父');
+
+    typePerson('2');
+    const box = root.querySelector<HTMLElement>('.dup-box')!;
+    expect(box.textContent).toContain('人物 2');
+    expect(box.textContent).toContain('有 4 套给了两个或更多不同父亲');
+    expect(box.querySelectorAll('.dup-card')).toHaveLength(4);
+    // 原枚举顺序：掩码 0、1、2、3
+    const heads = box.querySelectorAll<HTMLElement>('.dup-head');
+    expect(heads[0].textContent).toContain('1:A 2:A');
+    expect(heads[3].textContent).toContain('1:B 2:B');
+
+    // 点开第四套才列出父亲与出处
+    expect(box.querySelectorAll('.dup-father')).toHaveLength(0);
+    click(heads[3]);
+    const card = root.querySelectorAll<HTMLElement>('.dup-card')[3];
+    expect(card.querySelectorAll('.dup-father')).toHaveLength(2);
+    expect(card.textContent).toContain('父亲 3');
+    expect(card.textContent).toContain('父亲 5');
+    expect(card.textContent).toContain('第 1 支（第 1 支）· 抄本 B · 第 1 条');
+    expect(card.textContent).toContain('第 2 支（第 2 支）· 抄本 B · 第 1 条');
+  });
+
+  it('同一父亲在两本里都出现：不算双父，查人物不误报', () => {
+    root = seedState({
+      branches: [branchState('b1', '第 1 支', [['1', '2']], [['1', '2']])],
+      query: { ancestor: '', descendant: '' },
+      locks: {},
+    });
+    typePerson('2');
+    const box = root.querySelector<HTMLElement>('.dup-box')!;
+    expect(box.textContent).toContain('均未出现两个不同父亲');
+    expect(box.querySelectorAll('.dup-card')).toHaveLength(0);
+  });
+
+  it('重复抄录也列明出处：同一父亲两行，展开后两处行号都在', () => {
+    root = seedState({
+      branches: [
+        branchState('b1', '第 1 支', [['1', '2'], ['1', '2']], [['3', '2']]),
+        branchState('b2', '第 2 支', [], [['4', '2']]),
+      ],
+      query: { ancestor: '', descendant: '' },
+      locks: {},
+    });
+    typePerson('2');
+    // 支1 选 A（父亲 1 重复两行）、支2 选 B（父亲 4）时命中；选法 1:A 2:A 只有父亲 1，不命中
+    const heads = root.querySelectorAll<HTMLElement>('.dup-head');
+    expect(heads).toHaveLength(2);
+    expect(heads[0].textContent).toContain('1:A 2:B');
+    click(heads[0]);
+    const card = root.querySelector<HTMLElement>('.dup-card')!;
+    expect(card.textContent).toContain('父亲 1');
+    expect(card.textContent).toContain('抄本 A · 第 1 条');
+    expect(card.textContent).toContain('抄本 A · 第 2 条');
+    expect(card.textContent).toContain('父亲 4');
+    expect(card.textContent).toContain('抄本 B · 第 1 条');
+  });
+
+  it('换人物查双父时不重算总览（总览节点原地保留）', () => {
+    root = seedState({
+      branches: [
+        branchState('b1', '第 1 支', [['1', '2']], [['3', '2']]),
+        branchState('b2', '第 2 支', [['2', '1']], [['1', '4']]),
+      ],
+      query: { ancestor: '1', descendant: '4' },
+      locks: {},
+    });
+    const statsBefore = root.querySelector<HTMLElement>('.stat-row')!;
+    const cardsBefore = root.querySelectorAll<HTMLElement>('.sel-card').length;
+    expect(cardsBefore).toBeGreaterThan(0);
+
+    typePerson('2');
+
+    // 只重绘了「按人物查双父」这一块：总览的节点仍在原处，未被整体重建
+    expect(root.contains(statsBefore)).toBe(true);
+    expect(root.querySelector<HTMLElement>('.stat-row')).toBe(statsBefore);
+    expect(root.querySelectorAll<HTMLElement>('.sel-card').length).toBe(cardsBefore);
+    expect(root.querySelector<HTMLElement>('.dup-box')!.textContent).toContain('人物 2');
+  });
+
+  it('试锁被退回时保留正在看的查人物明细', () => {
+    // 未锁定时人物 2 在选法 10、11 双父；锁定第 1 支=A 后 00/01 全部作废，应退回
+    root = seedState({
+      branches: [
+        branchState('b1', '第 1 支', [['1', '2'], ['3', '2']], [['1', '2']]),
+        branchState('b2', '第 2 支', [['2', '1']], [['1', '2']]),
+      ],
+      query: { ancestor: '1', descendant: '2' },
+      locks: {},
+    });
+    typePerson('2');
+    click(root.querySelectorAll<HTMLElement>('.dup-head')[0]);
+    const beforeExpanded = root.querySelectorAll<HTMLElement>('.dup-card .dup-father').length;
+    expect(beforeExpanded).toBeGreaterThan(0);
+
+    const select = branchCard(root, 0).querySelector<HTMLSelectElement>('.lock-group select')!;
+    // 该锁定会使全部选法作废，被退回
+    setSelect(select, '0');
+
+    const text = root.textContent ?? '';
+    expect(text).toContain('已退回');
+
+    // 退回后仍停留在人物 2，明细仍展开在原来那套选法上
+    const inputAfter = root.querySelector<HTMLInputElement>('input[aria-label="按人物查双父的人物编号"]')!;
+    expect(inputAfter.value).toBe('2');
+    const cardAfter = root.querySelector<HTMLElement>('.dup-card')!;
+    expect(cardAfter.querySelectorAll('.dup-father').length).toBeGreaterThan(0);
+    // 锁定确实回到未锁定
+    const selectAfter = branchCard(root, 0).querySelector<HTMLSelectElement>('.lock-group select')!;
+    expect(selectAfter.value).toBe('');
+  });
+
+  it('改录生效后按现状重查同一人物', () => {
+    root = seedState({
+      branches: [branchState('b1', '第 1 支', [['1', '2']], [['3', '2']])],
+      query: { ancestor: '', descendant: '' },
+      locks: {},
+    });
+    typePerson('2');
+    // 两支抄本各一个父亲，任一套选法都只有一个父亲
+    expect(root.querySelector<HTMLElement>('.dup-box')!.textContent).toContain('均未出现两个不同父亲');
+
+    // 把抄本 B 改成 4→2，再在抄本 A 加一条 5→2：于是 A 有两个父亲，B 仍一个
+    const bCard = branchCard(root, 0);
+    fillRelation(copyBox(bCard, 1), 0, '4', '2');
+    click(copyBox(branchCard(root, 0), 0).querySelector('button.add-rel')!);
+    fillRelation(copyBox(branchCard(root, 0), 0), 1, '5', '2');
+
+    const box = root.querySelector<HTMLElement>('.dup-box')!;
+    expect(box.textContent).toContain('有 1 套给了两个或更多不同父亲');
+    const heads = box.querySelectorAll<HTMLElement>('.dup-head');
+    expect(heads).toHaveLength(1);
+    expect(heads[0].textContent).toContain('1:A');
+    expect(heads[0].textContent).toContain('2 个不同父亲');
+  });
+
+  it('总览作废明细只留精简结果，不再逐套列关系图与完整原因', () => {
+    click([...root.querySelectorAll('button')].find((b) => b.textContent === '载入示例')!);
+    // 载入示例后作废 2 套，明细为掩码 + 原因类别
+    const rows = root.querySelectorAll<HTMLElement>('.invalid-summary-row');
+    expect(rows).toHaveLength(2);
+    expect(root.querySelector('.invalid-detail')!.textContent).not.toContain('两个不同父亲');
+    expect(root.querySelectorAll('.invalid-detail .sel-card')).toHaveLength(0);
+    expect([...rows].map((r) => r.querySelector('.invalid-kinds')!.textContent)).toEqual(
+      expect.arrayContaining(['成环', '双父']),
+    );
   });
 });
